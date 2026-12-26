@@ -22,9 +22,19 @@ In IntelliJ IDEA, open `backend/pom.xml` as a Maven project.
 
 Alternatively, with those variables supplied to your shell, run `.\mvnw.cmd spring-boot:run` in PowerShell or `./mvnw spring-boot:run` on Unix. Check `http://localhost:8080/actuator/health` after startup.
 
-## Create a learning note
+## Learning notes API
 
-Send `POST /api/v1/notes` with `Content-Type: application/json`.
+| Method and path | Success | Behaviour |
+| --- | --- | --- |
+| `POST /api/v1/notes` | 201 Created | Returns the full note and a `Location` header pointing to `/api/v1/notes/{id}`. |
+| `GET /api/v1/notes/{id}` | 200 OK | Returns one full note by UUID. |
+| `GET /api/v1/notes` | 200 OK | Returns a page of summaries, optionally filtered by topic. |
+| `PUT /api/v1/notes/{id}` | 200 OK | Replaces all editable fields and returns the full note. |
+| `DELETE /api/v1/notes/{id}` | 204 No Content | Permanently deletes the note and returns an empty body. |
+
+### Create and replace
+
+Use `Content-Type: application/json` for POST and PUT. Both accept the same request body.
 
 ```json
 {
@@ -35,11 +45,68 @@ Send `POST /api/v1/notes` with `Content-Type: application/json`.
 }
 ```
 
-Success returns **201 Created** with `Location: /api/v1/notes/{id}`. The JSON response includes the four note fields, a server-generated UUIDv7 `id` and equal `createdAt` and `updatedAt` timestamps. Retrieving a note by URL is not implemented yet.
+Example full note returned by POST, individual GET or PUT
+
+```json
+{
+  "id": "019b5654-7820-7abc-8def-123456789abc",
+  "title": "Productive Meditation",
+  "topic": "Deep Work",
+  "content": "Concentrate on a single problem while walking.",
+  "source": "Deep Work by Cal Newport",
+  "createdAt": "2026-01-10T10:00:00Z",
+  "updatedAt": "2026-01-10T10:00:00Z"
+}
+```
 
 Title, topic and content must be nonblank and are limited to 200, 100 and 20,000 characters respectively. Source is optional and limited to 500 characters. The service strips surrounding whitespace from title, topic and source, stores a blank source as `null` and preserves content formatting.
 
-Invalid fields return **400 Bad Request** with an `application/problem+json` body and an `errors` object keyed by field name.
+The server generates the UUIDv7 and timestamps. PUT preserves the ID and creation time. Omitting `source`, sending `null` or sending a blank value clears it. The update time changes only when the normalized values change.
+
+### List and filter
+
+For example, `GET /api/v1/notes?topic=Deep%20Work&page=0&size=20` returns the first page of notes about Deep Work.
+
+| Parameter | Default | Rules |
+| --- | --- | --- |
+| `page` | 0 | Zero-based, non-negative integer. The offset `page × size` must fit a signed 32-bit integer. |
+| `size` | 20 | Integer from 1 to 100 inclusive. |
+| `topic` | All topics | Surrounding whitespace is removed. Blank values disable filtering. Matching is exact and case-insensitive. |
+
+Results are ordered by `updatedAt` descending, then by `id` descending. Pages with no matching rows return 200 and an empty `items` array. Totals describe the entire filtered result.
+
+```json
+{
+  "items": [
+    {
+      "id": "019b5654-7820-7abc-8def-123456789abc",
+      "title": "Productive Meditation",
+      "topic": "Deep Work",
+      "updatedAt": "2026-01-10T10:00:00Z"
+    }
+  ],
+  "page": 0,
+  "size": 20,
+  "totalElements": 1,
+  "totalPages": 1,
+  "hasNext": false
+}
+```
+
+### Errors
+
+Invalid fields, malformed JSON, invalid UUIDs and invalid pagination return **400 Bad Request**. Individual GET, PUT and DELETE return **404 Not Found** for a missing note. Errors use `application/problem+json`. Field validation also includes an `errors` object.
+
+```json
+{
+  "type": "about:blank",
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "Invalid note fields.",
+  "instance": "/api/v1/notes",
+  "errors": { "title": "must not be blank" }
+}
+```
 
 ## Schemas and migrations
 
@@ -51,6 +118,6 @@ Flyway applies [V1](src/main/resources/db/migration/V1__create_learning_notes.sq
 
 With Docker running, execute `.\mvnw.cmd clean verify` in PowerShell or `./mvnw clean verify` on Unix. No local Compose database or development passwords are required.
 
-Testcontainers starts a disposable PostgreSQL 18.7 instance on a dynamically mapped port. The test fixture provisions separate logins and schemas. Tests check startup, runtime privileges, Flyway history ownership, V1 and note creation through MockMvc, including validation and committed rows. A missing Docker engine fails the test run.
+Testcontainers starts a disposable PostgreSQL 18.7 instance on a dynamically mapped port. The test fixture provisions separate logins and schemas. Tests check startup, runtime privileges, Flyway history ownership, V1 and all five note operations through MockMvc. They verify committed rows, validation failures, pagination, filtering and the columns selected by Hibernate. A missing Docker engine fails the test run.
 
 Maven tests and `spring-boot:run` use UTC because the JDBC driver sends the JVM time zone at connection startup. PostgreSQL 18.7 rejected the Windows JVM alias `Asia/Calcutta` in local testing. Use the same VM option for direct IntelliJ JUnit runs or when launching the JAR.
