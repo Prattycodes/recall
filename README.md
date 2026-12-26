@@ -2,9 +2,33 @@
 
 Recall is a planned AI-powered learning companion for turning personal notes into active recall practice and scheduled reviews.
 
-## Current status
+## 🚧 Current Status
 
-**Phase 1.2 — Repository setup.** The monorepo contains directory placeholders, engineering guidelines and Git ignore rules. No application code, infrastructure or product features have been implemented.
+Recall is currently under active development.
+
+The backend supports learning note management and
+AI-powered active recall question generation.
+
+| Feature | Status |
+|---|---|
+| Monorepo setup | ✅ Completed |
+| Spring Boot backend | ✅ Completed |
+| PostgreSQL with Docker Compose | ✅ Completed |
+| Flyway database migrations | ✅ Completed |
+| Database role separation | ✅ Completed |
+| Learning Notes CRUD APIs | ✅ Completed |
+| Pagination and validation | ✅ Completed |
+| Centralized exception handling | ✅ Completed |
+| Spring AI integration | ✅ Implemented |
+| AI-powered question generation | ✅ Live tested |
+| Generated question persistence | 🚧 In Progress |
+| AI-powered answer evaluation | 📋 Planned |
+| Answer history and feedback | 📋 Planned |
+| Knowledge gap identification | 📋 Planned |
+| Spaced repetition | 📋 Planned |
+| React frontend | 📋 Planned |
+| Deployment | 📋 Planned |
+
 
 ## Problem
 
