@@ -6,13 +6,17 @@ import java.util.Map;
 import java.util.UUID;
 
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -28,16 +32,20 @@ import tools.jackson.databind.json.JsonMapper;
 import io.github.prattycodes.recall.notes.dto.LearningNoteResponse;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
+@SpringBootTest(properties = "spring.jpa.show-sql=true")
 @AutoConfigureMockMvc
 @Testcontainers
 class RecallApplicationTests {
 
+    private static final String ENDPOINT = "/api/v1/notes";
     private static final String RUNTIME_PASSWORD = UUID.randomUUID().toString();
     private static final String MIGRATOR_PASSWORD = UUID.randomUUID().toString();
 
@@ -63,12 +71,23 @@ class RecallApplicationTests {
         registry.add("spring.flyway.password", () -> MIGRATOR_PASSWORD);
     }
 
+    private final MockMvc mvc;
+    private final JsonMapper json;
+    private final JdbcTemplate jdbc;
+
+    @Autowired
+    RecallApplicationTests(MockMvc mvc, JsonMapper json, JdbcTemplate jdbc) {
+        this.mvc = mvc;
+        this.json = json;
+        this.jdbc = jdbc;
+    }
+
     @Test
     void contextLoads() {
     }
 
     @Test
-    void runtimeUsesRestrictedRole(@Autowired JdbcTemplate jdbc) {
+    void runtimeUsesRestrictedRole() {
         assertThat(jdbc.queryForObject("select current_user", String.class)).isEqualTo("recall_user");
         assertThat(jdbc.queryForObject("select has_schema_privilege('recall_app', 'USAGE')", Boolean.class))
                 .isTrue();
@@ -97,21 +116,36 @@ class RecallApplicationTests {
                 """, Boolean.class)).isTrue();
     }
 
+    private Map<String, String> validRequest() {
+        return new HashMap<>(Map.of("title", "Recall", "topic", "Learning", "content", "Practice retrieval."));
+    }
+
+    private LearningNoteResponse createNote() throws Exception {
+        var request = validRequest();
+        request.put("source", "Notebook");
+        var response = mvc.perform(post(ENDPOINT).contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(request)))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse();
+        return json.readValue(response.getContentAsByteArray(), LearningNoteResponse.class);
+    }
+
+    private LearningNoteResponse storedNote(UUID id) {
+        return jdbc.queryForObject("""
+                select id, title, topic, content, source, created_at, updated_at
+                from recall_app.learning_notes where id = ?
+                """, (rs, row) -> new LearningNoteResponse(
+                rs.getObject("id", UUID.class), rs.getString("title"), rs.getString("topic"),
+                rs.getString("content"), rs.getString("source"),
+                rs.getTimestamp("created_at").toInstant(), rs.getTimestamp("updated_at").toInstant()), id);
+    }
+
+    private int countNotes() {
+        return jdbc.queryForObject("select count(*) from recall_app.learning_notes", Integer.class);
+    }
+
     @Nested
     class CreateLearningNote {
-
-        private static final String ENDPOINT = "/api/v1/notes";
-
-        private final MockMvc mvc;
-        private final JsonMapper json;
-        private final JdbcTemplate jdbc;
-
-        @Autowired
-        CreateLearningNote(MockMvc mvc, JsonMapper json, JdbcTemplate jdbc) {
-            this.mvc = mvc;
-            this.json = json;
-            this.jdbc = jdbc;
-        }
 
         @Test
         void returnsCreatedNoteAndCommitsItAsRuntimeUser() throws Exception {
@@ -143,15 +177,7 @@ class RecallApplicationTests {
 
             // Read after the HTTP transaction commits, outside Hibernate's persistence context.
             assertThat(jdbc.queryForObject("select current_user", String.class)).isEqualTo("recall_user");
-            var stored = jdbc.queryForObject("""
-                    select id, title, topic, content, source, created_at, updated_at
-                    from recall_app.learning_notes where id = ?
-                    """, (rs, row) -> new LearningNoteResponse(
-                    rs.getObject("id", UUID.class), rs.getString("title"), rs.getString("topic"),
-                    rs.getString("content"), rs.getString("source"),
-                    rs.getTimestamp("created_at").toInstant(), rs.getTimestamp("updated_at").toInstant()),
-                    note.id());
-            assertThat(stored).isEqualTo(note);
+            assertThat(storedNote(note.id())).isEqualTo(note);
         }
 
         @ParameterizedTest
@@ -209,13 +235,254 @@ class RecallApplicationTests {
             assertThat(response.getContentAsString()).doesNotContain("private test input", "Exception", "trace");
             assertThat(countNotes()).isEqualTo(before);
         }
+    }
 
-        private Map<String, String> validRequest() {
-            return new HashMap<>(Map.of("title", "Recall", "topic", "Learning", "content", "Practice retrieval."));
+    @Nested
+    class GetLearningNote {
+
+        @Test
+        void returnsTheCompleteSavedNote() throws Exception {
+            var note = createNote();
+            var response = mvc.perform(get(ENDPOINT + "/{id}", note.id()))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse();
+            assertThat(json.readValue(response.getContentAsByteArray(), LearningNoteResponse.class))
+                    .isEqualTo(note);
         }
 
-        private int countNotes() {
-            return jdbc.queryForObject("select count(*) from recall_app.learning_notes", Integer.class);
+        @Test
+        void missingNoteReturnsNotFound() throws Exception {
+            mvc.perform(get(ENDPOINT + "/{id}", UUID.randomUUID()))
+                    .andExpect(status().isNotFound())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.status").value(404));
+        }
+
+        @Test
+        void invalidIdReturnsBadRequest() throws Exception {
+            mvc.perform(get(ENDPOINT + "/not-a-uuid"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.status").value(400));
+        }
+    }
+
+    @Nested
+    class ListLearningNotes {
+
+        @BeforeEach
+        void resetTestNotes() {
+            assertThat(jdbc.queryForObject("select current_database()", String.class)).isEqualTo("recall_test");
+            jdbc.update("delete from recall_app.learning_notes");
+        }
+
+        private void insertNote(int id, String topic, int day) {
+            jdbc.update("""
+                    insert into recall_app.learning_notes (id, title, topic, content, source, created_at, updated_at)
+                    values (?, ?, ?, repeat('x', 20000), 'Notebook', timestamptz '2026-01-01 UTC',
+                            timestamptz '2026-01-01 UTC' + ? * interval '1 day')
+                    """, new UUID(0, id), "Note " + id, topic, day);
+        }
+
+        @Test
+        void defaultsToFirstPageAndTreatsBlankTopicAsUnfiltered() throws Exception {
+            insertNote(1, "Java", 1);
+            insertNote(2, "SQL", 2);
+
+            mvc.perform(get(ENDPOINT).param("topic", "  "))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.page").value(0))
+                    .andExpect(jsonPath("$.size").value(20))
+                    .andExpect(jsonPath("$.totalElements").value(2))
+                    .andExpect(jsonPath("$.totalPages").value(1))
+                    .andExpect(jsonPath("$.hasNext").value(false))
+                    .andExpect(jsonPath("$.items.length()").value(2));
+        }
+
+        @Test
+        void returnsEmptyPageForNoMatches() throws Exception {
+            insertNote(1, "JavaScript", 1);
+
+            mvc.perform(get(ENDPOINT).param("topic", "Java"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.items").isArray())
+                    .andExpect(jsonPath("$.items").isEmpty())
+                    .andExpect(jsonPath("$.totalElements").value(0))
+                    .andExpect(jsonPath("$.totalPages").value(0))
+                    .andExpect(jsonPath("$.hasNext").value(false));
+        }
+
+        @Test
+        void paginatesExactTopicMatchesByUpdateTimeThenDescendingId() throws Exception {
+            insertNote(1, "Java", 2);
+            insertNote(2, "JAVA", 2);
+            insertNote(3, "java", 1);
+            insertNote(4, "JavaScript", 3);
+
+            mvc.perform(get(ENDPOINT).param("topic", "  JaVa  ").param("size", "2"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.items.length()").value(2))
+                    .andExpect(jsonPath("$.items[0].id").value(new UUID(0, 2).toString()))
+                    .andExpect(jsonPath("$.items[0].title").value("Note 2"))
+                    .andExpect(jsonPath("$.items[0].topic").value("JAVA"))
+                    .andExpect(jsonPath("$.items[0].updatedAt").value("2026-01-03T00:00:00Z"))
+                    .andExpect(jsonPath("$.items[0].content").doesNotHaveJsonPath())
+                    .andExpect(jsonPath("$.items[0].source").doesNotHaveJsonPath())
+                    .andExpect(jsonPath("$.items[0].createdAt").doesNotHaveJsonPath())
+                    .andExpect(jsonPath("$.items[1].title").value("Note 1"))
+                    .andExpect(jsonPath("$.page").value(0))
+                    .andExpect(jsonPath("$.size").value(2))
+                    .andExpect(jsonPath("$.totalElements").value(3))
+                    .andExpect(jsonPath("$.totalPages").value(2))
+                    .andExpect(jsonPath("$.hasNext").value(true));
+
+            mvc.perform(get(ENDPOINT).param("topic", "java").param("page", "1").param("size", "2"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.items.length()").value(1))
+                    .andExpect(jsonPath("$.items[0].title").value("Note 3"))
+                    .andExpect(jsonPath("$.page").value(1))
+                    .andExpect(jsonPath("$.totalElements").value(3))
+                    .andExpect(jsonPath("$.hasNext").value(false));
+        }
+
+        @Test
+        void largestRepresentableOffsetReturnsAnEmptyPageWithoutOverflow() throws Exception {
+            insertNote(1, "Java", 1);
+            mvc.perform(get(ENDPOINT).param("page", "2147483647").param("size", "1"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.items").isEmpty())
+                    .andExpect(jsonPath("$.page").value(Integer.MAX_VALUE))
+                    .andExpect(jsonPath("$.totalElements").value(1))
+                    .andExpect(jsonPath("$.totalPages").value(1))
+                    .andExpect(jsonPath("$.hasNext").value(false));
+        }
+
+        @Test
+        @ExtendWith(OutputCaptureExtension.class)
+        void selectsOnlySummaryColumnsInPostgres(CapturedOutput output) throws Exception {
+            insertNote(1, "SQL", 1);
+            insertNote(2, "SQL", 2);
+
+            mvc.perform(get(ENDPOINT).param("page", "1").param("size", "1"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.items[0].title").value("Note 1"));
+
+            var selects = output.getOut().lines()
+                    .filter(line -> line.contains(" from recall_app.learning_notes "))
+                    .filter(line -> !line.contains("count("))
+                    .toList();
+            assertThat(selects).singleElement().asString()
+                    .contains(".id", ".title", ".topic", ".updated_at", "offset", "fetch first")
+                    .doesNotContain(".content", ".source", ".created_at", "*");
+        }
+
+        @ParameterizedTest
+        @CsvSource({"-1,20", "0,0", "0,-1", "0,101", "21474837,100", "2147483648,1", "abc,20", "0,1.5"})
+        void rejectsInvalidPagination(String page, String size) throws Exception {
+            mvc.perform(get(ENDPOINT).param("page", page).param("size", size))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.status").value(400))
+                    .andExpect(jsonPath("$.detail").isNotEmpty());
+        }
+    }
+
+    @Nested
+    class UpdateLearningNote {
+
+        private LearningNoteResponse replace(UUID id, Map<String, String> request) throws Exception {
+            var response = mvc.perform(put(ENDPOINT + "/{id}", id).contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsBytes(request)))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse();
+            return json.readValue(response.getContentAsByteArray(), LearningNoteResponse.class);
+        }
+
+        @Test
+        void replacesEditableFieldsAndReturnsCommittedTimestamp() throws Exception {
+            var original = createNote();
+            int before = countNotes();
+            String content = "  First line\n\n\tSecond line  ";
+            var updated = replace(original.id(), Map.of(
+                    "title", "  Updated title ", "topic", " Java ", "content", content, "source", "  Manual ",
+                    "id", UUID.randomUUID().toString(), "createdAt", "2000-01-01T00:00:00Z"));
+
+            assertThat(updated.id()).isEqualTo(original.id());
+            assertThat(updated.createdAt()).isEqualTo(original.createdAt());
+            assertThat(updated.updatedAt()).isAfter(original.updatedAt());
+            assertThat(updated.title()).isEqualTo("Updated title");
+            assertThat(updated.topic()).isEqualTo("Java");
+            assertThat(updated.content()).isEqualTo(content);
+            assertThat(updated.source()).isEqualTo("Manual");
+            assertThat(storedNote(original.id())).isEqualTo(updated);
+            assertThat(countNotes()).isEqualTo(before);
+        }
+
+        @Test
+        void identicalNormalizedValuesLeaveTimestampUnchanged() throws Exception {
+            var original = createNote();
+            var request = validRequest();
+            request.put("title", " Recall ");
+            request.put("source", " Notebook ");
+            assertThat(replace(original.id(), request)).isEqualTo(original);
+            assertThat(storedNote(original.id())).isEqualTo(original);
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void clearsOmittedOrBlankSource(boolean omitSource) throws Exception {
+            var original = createNote();
+            var request = validRequest();
+            if (!omitSource) {
+                request.put("source", "  ");
+            }
+            var updated = replace(original.id(), request);
+            assertThat(updated.source()).isNull();
+            assertThat(storedNote(original.id())).isEqualTo(updated);
+        }
+
+        @ParameterizedTest
+        @CsvSource({"title,0", "topic,0", "content,0", "title,201", "topic,101", "content,20001", "source,501"})
+        void invalidReplacementLeavesOriginalIntact(String field, int length) throws Exception {
+            var original = createNote();
+            var request = validRequest();
+            request.put(field, "x".repeat(length));
+            mvc.perform(put(ENDPOINT + "/{id}", original.id()).contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsBytes(request)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.errors." + field).isNotEmpty());
+            assertThat(storedNote(original.id())).isEqualTo(original);
+        }
+
+        @Test
+        void missingNoteReturnsNotFoundWithoutInserting() throws Exception {
+            int before = countNotes();
+            mvc.perform(put(ENDPOINT + "/{id}", UUID.randomUUID()).contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsBytes(validRequest())))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.status").value(404));
+            assertThat(countNotes()).isEqualTo(before);
+        }
+    }
+
+    @Nested
+    class DeleteLearningNote {
+
+        @Test
+        void removesTheRowAndSubsequentRequestsReturnNotFound() throws Exception {
+            var note = createNote();
+            mvc.perform(delete(ENDPOINT + "/{id}", note.id()))
+                    .andExpect(status().isNoContent())
+                    .andExpect(content().string(""));
+            assertThat(jdbc.queryForObject("select count(*) from recall_app.learning_notes where id = ?",
+                    Integer.class, note.id())).isZero();
+            mvc.perform(get(ENDPOINT + "/{id}", note.id()))
+                    .andExpect(status().isNotFound());
+            mvc.perform(delete(ENDPOINT + "/{id}", note.id()))
+                    .andExpect(status().isNotFound())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.status").value(404));
         }
     }
 }

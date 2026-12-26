@@ -44,10 +44,14 @@ public class LearningNote {
     }
 
     public LearningNote(String title, String topic, String content, String source) {
-        this.title = title;
-        this.topic = topic;
+        replaceDetails(title, topic, content, source);
+    }
+
+    public void replaceDetails(String title, String topic, String content, String source) {
+        this.title = title.strip();
+        this.topic = topic.strip();
         this.content = content;
-        this.source = source;
+        this.source = source == null || source.isBlank() ? null : source.strip();
     }
 
     @PrePersist
