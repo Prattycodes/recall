@@ -1,6 +1,31 @@
 spring:
   application:
     name: recall-backend
+  datasource:
+    url: ${RECALL_DB_URL:jdbc:postgresql://127.0.0.1:5433/recall}
+    username: ${RECALL_DB_USERNAME:recall_user}
+    password: ${RECALL_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 5
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        default_schema: recall_app
+    open-in-view: false
+    show-sql: false
+  flyway:
+    enabled: true
+    url: ${RECALL_DB_URL:jdbc:postgresql://127.0.0.1:5433/recall}
+    user: ${RECALL_FLYWAY_USERNAME:recall_migrator}
+    password: ${RECALL_FLYWAY_PASSWORD}
+    default-schema: recall_history
+    schemas: [recall_history, recall_app]
+    create-schemas: false
+    locations: classpath:db/migration
+    clean-disabled: true
+    baseline-on-migrate: false
 
 server:
   port: 8080
