@@ -1,0 +1,61 @@
+# Java and Maven
+target/
+/backend/out/
+*.class
+
+# IntelliJ IDEA and local VS Code files
+.idea/
+*.iml
+*.iws
+*.ipr
+**/.vscode/*
+!**/.vscode/extensions.json
+!**/.vscode/tasks.json
+!**/.vscode/launch.json
+
+# Node.js and Vite
+node_modules/
+/frontend/dist/
+/frontend/dist-ssr/
+/frontend/.vite/
+/frontend/.vite-temp/
+/frontend/*.tsbuildinfo
+
+# Local environment overrides and shareable templates
+.env
+.env.*
+!.env.example
+
+# Local credentials, private keys and keystores
+credentials.json
+credentials.properties
+service-account*.json
+*.key
+*.p12
+*.pfx
+*.jks
+*.pem
+!*.public.pem
+id_rsa
+id_ed25519
+
+# Local PostgreSQL volumes
+/pgdata/
+/postgres-data/
+/infra/pgdata/
+/infra/postgres-data/
+/infra/postgres/data/
+
+# Runtime logs and test coverage
+*.log
+/logs/
+/backend/logs/
+/frontend/coverage/
+/frontend/.nyc_output/
+/backend/jacoco.exec
+
+# Windows and macOS
+Thumbs.db
+Desktop.ini
+.DS_Store
+._*
