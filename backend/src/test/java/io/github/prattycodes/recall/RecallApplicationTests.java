@@ -12,26 +12,37 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.ApplicationContext;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.MountableFile;
 import tools.jackson.databind.json.JsonMapper;
 
+import io.github.prattycodes.recall.assessment.Difficulty;
+import io.github.prattycodes.recall.assessment.GeneratedQuestion;
+import io.github.prattycodes.recall.assessment.QuestionGenerator;
 import io.github.prattycodes.recall.notes.dto.LearningNoteResponse;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -40,7 +51,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest(properties = "spring.jpa.show-sql=true")
+@SpringBootTest(properties = {
+        "spring.jpa.show-sql=true", "RECALL_AI_ENABLED=false",
+        "spring.ai.openai.api-key=", "spring.ai.openai.base-url=http://127.0.0.1:1/v1"
+})
 @AutoConfigureMockMvc
 @Testcontainers
 class RecallApplicationTests {
@@ -84,6 +98,16 @@ class RecallApplicationTests {
 
     @Test
     void contextLoads() {
+    }
+
+    @Test
+    void disabledAiNeedsNoCredentialsAndCreatesNoChatModel(@Autowired ApplicationContext context) throws Exception {
+        assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
+        assertThat(context.getBeansOfType(QuestionGenerator.class)).isEmpty();
+        mvc.perform(post(ENDPOINT + "/{id}/questions", createNote().id()))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(503));
     }
 
     @Test
@@ -142,6 +166,85 @@ class RecallApplicationTests {
 
     private int countNotes() {
         return jdbc.queryForObject("select count(*) from recall_app.learning_notes", Integer.class);
+    }
+
+    @Nested
+    class GenerateQuestion {
+
+        private static final String QUESTIONS = ENDPOINT + "/{id}/questions";
+
+        @MockitoBean
+        QuestionGenerator generator;
+
+        private UUID saveMaterial(String content) throws Exception {
+            var request = validRequest();
+            request.put("content", content);
+            var response = mvc.perform(post(ENDPOINT).contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsBytes(request)))
+                    .andExpect(status().isCreated())
+                    .andReturn().getResponse();
+            return json.readValue(response.getContentAsByteArray(), LearningNoteResponse.class).id();
+        }
+
+        @ParameterizedTest
+        @EnumSource(Difficulty.class)
+        void generatesFromOnlyTheSelectedNoteOutsideTransactions(Difficulty difficulty) throws Exception {
+            String material = "class Note { String json = \"{\\\"key\\\": 42}\"; }";
+            UUID id = saveMaterial(material);
+            String question = "What does the string in this example represent?";
+            when(generator.generate("Recall", "Learning", material)).thenAnswer(invocation -> {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                return new GeneratedQuestion(question, difficulty);
+            });
+
+            mvc.perform(post(QUESTIONS, id))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.noteId").value(id.toString()))
+                    .andExpect(jsonPath("$.question").value(question))
+                    .andExpect(jsonPath("$.difficulty").value(difficulty.name()))
+                    .andExpect(jsonPath("$.content").doesNotExist());
+        }
+
+        @Test
+        void rejectsBadAndUnknownIdsBeforeGeneration() throws Exception {
+            mvc.perform(post(QUESTIONS, "invalid"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.status").value(400));
+            mvc.perform(post(QUESTIONS, UUID.randomUUID()))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.status").value(404));
+            verifyNoInteractions(generator);
+        }
+
+        @Test
+        void rejectsInsufficientOrExcessiveContentWithoutCallingProvider() throws Exception {
+            for (String material : new String[] {"a ".repeat(19), "x".repeat(8001)}) {
+                UUID id = saveMaterial(material);
+                mvc.perform(post(QUESTIONS, id))
+                        .andExpect(status().isUnprocessableContent())
+                        .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                        .andExpect(jsonPath("$.status").value(422));
+                assertThat(storedNote(id).content()).isEqualTo(material);
+            }
+            verifyNoInteractions(generator);
+        }
+
+        @Test
+        void rejectsUnusableQuestionsWithoutReturningProviderText() throws Exception {
+            UUID id = saveMaterial("Active recall involves retrieving knowledge from memory.");
+            when(generator.generate(anyString(), anyString(), anyString()))
+                    .thenReturn(null, new GeneratedQuestion(null, Difficulty.EASY),
+                            new GeneratedQuestion("  ", Difficulty.MEDIUM),
+                            new GeneratedQuestion("x".repeat(501), Difficulty.HARD),
+                            new GeneratedQuestion("Private question?", null));
+
+            for (int i = 0; i < 5; i++) {
+                mvc.perform(post(QUESTIONS, id))
+                        .andExpect(status().isBadGateway())
+                        .andExpect(jsonPath("$.status").value(502))
+                        .andExpect(jsonPath("$.question").doesNotExist());
+            }
+        }
     }
 
     @Nested

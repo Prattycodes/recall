@@ -1,6 +1,35 @@
+recall:
+  ai:
+    # Spring AI selects a provider by name. Only an explicit true enables it.
+    chat-provider:
+      "true": openai
+
 spring:
   application:
     name: recall-backend
+  ai:
+    model:
+      chat: ${recall.ai.chat-provider.${RECALL_AI_ENABLED:false}:none}
+      embedding: none
+      image: none
+      audio:
+        speech: none
+        transcription: none
+      moderation: none
+      decision: none
+    chat:
+      client:
+        enabled: ${RECALL_AI_ENABLED:false}
+        tool-calling:
+          enabled: false
+    openai:
+      api-key: ${OPENAI_API_KEY:}
+      timeout: 30s
+      max-retries: 0
+      chat:
+        api: chat-completions
+        model: ${RECALL_AI_MODEL:gpt-5.4-nano}
+        max-completion-tokens: 300
   datasource:
     url: ${RECALL_DB_URL:jdbc:postgresql://127.0.0.1:5433/recall}
     username: ${RECALL_DB_USERNAME:recall_user}
@@ -28,6 +57,7 @@ spring:
     baseline-on-migrate: false
 
 server:
+  address: 127.0.0.1
   port: 8080
 
 management:

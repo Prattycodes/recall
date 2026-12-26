@@ -108,6 +108,47 @@ Invalid fields, malformed JSON, invalid UUIDs and invalid pagination return **40
 }
 ```
 
+## Generate a recall question
+
+AI is off by default. Notes CRUD needs no provider credentials. The server binds to `127.0.0.1:8080` because this demonstration has no authentication. Keep it local and do not publish or proxy the endpoint.
+
+### Enable locally
+
+After review, open the same private IntelliJ run configuration described above and add the following environment variables. Restart Recall to apply changes.
+
+| Variable | Purpose |
+| --- | --- |
+| `RECALL_AI_ENABLED` | Set to `true` to enable OpenAI chat. Omit or set to `false` to disable it. |
+| `OPENAI_API_KEY` | Supply your key privately through the backend environment. Never put it in source, shared run settings or a request. |
+| `RECALL_AI_MODEL` | Optional, defaults to `gpt-5.4-nano`. Overrides must support Chat Completions and strict JSON Schema output. |
+
+Startup makes no generation request. Each manual generation sends the selected note's title, topic and content to OpenAI and can incur charges. Use only material you are comfortable sending. The service limits completion tokens to 300 and sets a 30-second timeout with no provider retries. A timeout can still incur charges.
+
+### API
+
+Send `POST /api/v1/notes/{noteId}/questions` with a saved note UUID and no body. A successful response is **200 OK**. Example
+
+```json
+{
+  "noteId": "019b5654-7820-7abc-8def-123456789abc",
+  "question": "How would you practise productive meditation while walking?",
+  "difficulty": "MEDIUM"
+}
+```
+
+The assessment service reads the note through `LearningNoteService.get`. Its read-only transaction finishes before generation. Content must contain at least 20 non-whitespace characters and fit within 8,000 characters including whitespace. Longer notes remain intact and the storage limit stays at 20,000. No note is truncated.
+
+Spring AI's `ChatClient` sends system instructions and a separate literal JSON message containing only the three note fields. The prompt treats all three as untrusted data. Native structured output supplies a question and an `EASY`, `MEDIUM` or `HARD` difficulty. Recall validates the result, limits questions to 500 characters and supplies the note ID itself. Questions are returned once and never stored. Check factual grounding before relying on a generated question.
+
+| Problem status | Meaning |
+| --- | --- |
+| 400 | Invalid note UUID |
+| 404 | Note not found |
+| 422 | Insufficient or excessive note content |
+| 502 | Invalid model output or provider failure |
+| 503 | Generation disabled, key missing, rate limited or temporarily unavailable |
+| 504 | Provider timeout |
+
 ## Schemas and migrations
 
 The runtime pool uses `recall_user`. Hibernate validates mappings against `recall_app`. Flyway connects separately as `recall_migrator` and maintains `recall_history.flyway_schema_history`. Both schemas must already exist. The runtime role has no access to the history schema.
@@ -119,5 +160,7 @@ Flyway applies [V1](src/main/resources/db/migration/V1__create_learning_notes.sq
 With Docker running, execute `.\mvnw.cmd clean verify` in PowerShell or `./mvnw clean verify` on Unix. No local Compose database or development passwords are required.
 
 Testcontainers starts a disposable PostgreSQL 18.7 instance on a dynamically mapped port. The test fixture provisions separate logins and schemas. Tests check startup, runtime privileges, Flyway history ownership, V1 and all five note operations through MockMvc. They verify committed rows, validation failures, pagination, filtering and the columns selected by Hibernate. A missing Docker engine fails the test run.
+
+No OpenAI account or key is needed for tests. MockMvc tests use a mock generator to check request handling and transaction boundaries. Adapter tests point the actual Spring AI client at a loopback-only HTTP stub with synthetic data. They check the outgoing schema, model, token budget, literal message handling, failure responses, timeouts and request counts.
 
 Maven tests and `spring-boot:run` use UTC because the JDBC driver sends the JVM time zone at connection startup. PostgreSQL 18.7 rejected the Windows JVM alias `Asia/Calcutta` in local testing. Use the same VM option for direct IntelliJ JUnit runs or when launching the JAR.
