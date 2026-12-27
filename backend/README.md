@@ -30,7 +30,7 @@ Alternatively, with those variables supplied to your shell, run `.\mvnw.cmd spri
 | `GET /api/v1/notes/{id}` | 200 OK | Returns one full note by UUID. |
 | `GET /api/v1/notes` | 200 OK | Returns a page of summaries, optionally filtered by topic. |
 | `PUT /api/v1/notes/{id}` | 200 OK | Replaces all editable fields and returns the full note. |
-| `DELETE /api/v1/notes/{id}` | 204 No Content | Permanently deletes the note and returns an empty body. |
+| `DELETE /api/v1/notes/{id}` | 204 No Content | Permanently deletes the note and its generated questions. Returns an empty body. |
 
 ### Create and replace
 
@@ -126,24 +126,31 @@ Startup makes no generation request. Each manual generation sends the selected n
 
 ### API
 
-Send `POST /api/v1/notes/{noteId}/questions` with a saved note UUID and no body. A successful response is **200 OK**. Example
+Send `POST /api/v1/notes/{noteId}/questions` with a saved note UUID and no body. Each successful request stores a new question and returns **201 Created**. Example response
 
 ```json
 {
+  "questionId": "019ba52e-28e0-7338-b842-824941df11af",
   "noteId": "019b5654-7820-7abc-8def-123456789abc",
   "question": "How would you practise productive meditation while walking?",
-  "difficulty": "MEDIUM"
+  "difficulty": "MEDIUM",
+  "createdAt": "2026-01-10T10:01:00Z"
 }
 ```
 
 The assessment service reads the note through `LearningNoteService.get`. Its read-only transaction finishes before generation. Content must contain at least 20 non-whitespace characters and fit within 8,000 characters including whitespace. Longer notes remain intact and the storage limit stays at 20,000. No note is truncated.
 
-Spring AI's `ChatClient` sends system instructions and a separate literal JSON message containing only the three note fields. The prompt treats all three as untrusted data. Native structured output supplies a question and an `EASY`, `MEDIUM` or `HARD` difficulty. Recall validates the result, limits questions to 500 characters and supplies the note ID itself. Questions are returned once and never stored. Check factual grounding before relying on a generated question.
+Spring AI's `ChatClient` sends system instructions and a separate literal JSON message containing only the three note fields. The prompt treats all three as untrusted data. Native structured output supplies a question and an `EASY`, `MEDIUM` or `HARD` difficulty. Recall validates the result and limits questions to 500 characters. Check factual grounding before relying on a generated question.
+
+After validation, `QuestionWriter` starts a short transaction and asks Notes to read the note again under a shared row lock. If the note disappeared or its snapshot changed, Recall discards the result. The lock prevents edits and deletion between this check and commit. Provider failures and invalid responses never reach the writer.
+
+Recall generates the question UUIDv7 and UTC creation time. Each row records the note ID and the original `updatedAt` in `note_updated_at`. Later edits preserve existing questions and their version timestamps. Deleting the note removes its questions. Repeating a request can incur another charge and create another row, even if the text is identical.
 
 | Problem status | Meaning |
 | --- | --- |
 | 400 | Invalid note UUID |
-| 404 | Note not found |
+| 404 | Note missing before generation or deleted before saving |
+| 409 | Note changed during generation. Review the updated note before requesting another question. |
 | 422 | Insufficient or excessive note content |
 | 502 | Invalid model output or provider failure |
 | 503 | Generation disabled, key missing, rate limited or temporarily unavailable |
@@ -153,13 +160,15 @@ Spring AI's `ChatClient` sends system instructions and a separate literal JSON m
 
 The runtime pool uses `recall_user`. Hibernate validates mappings against `recall_app`. Flyway connects separately as `recall_migrator` and maintains `recall_history.flyway_schema_history`. Both schemas must already exist. The runtime role has no access to the history schema.
 
-Flyway applies [V1](src/main/resources/db/migration/V1__create_learning_notes.sql) on startup to create `recall_app.learning_notes`. Put future migrations in `src/main/resources/db/migration/`. **Explicitly qualify application objects with `recall_app.`** because Flyway's default schema is `recall_history`.
+On startup Flyway applies pending migrations. [V1](src/main/resources/db/migration/V1__create_learning_notes.sql) creates `recall_app.learning_notes`. [V2](src/main/resources/db/migration/V2__create_questions.sql) creates `recall_app.questions` with a difficulty check, an index on `note_id` and a cascading foreign key to the note. The migrator's existing default privileges grant the runtime role `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the new table.
+
+Put future migrations in `src/main/resources/db/migration/`. **Explicitly qualify application objects with `recall_app.`** because Flyway's default schema is `recall_history`.
 
 ## Integration tests
 
 With Docker running, execute `.\mvnw.cmd clean verify` in PowerShell or `./mvnw clean verify` on Unix. No local Compose database or development passwords are required.
 
-Testcontainers starts a disposable PostgreSQL 18.7 instance on a dynamically mapped port. The test fixture provisions separate logins and schemas. Tests check startup, runtime privileges, Flyway history ownership, V1 and all five note operations through MockMvc. They verify committed rows, validation failures, pagination, filtering and the columns selected by Hibernate. A missing Docker engine fails the test run.
+Testcontainers starts a disposable PostgreSQL 18.7 instance on a dynamically mapped port. The test fixture provisions separate logins and schemas. Tests check startup, runtime privileges, Flyway history ownership and both migrations. They exercise all five note operations, question persistence, version conflicts and cascade deletion. A second database connection verifies that the note lock blocks competing writes until commit. A missing Docker engine fails the test run.
 
 No OpenAI account or key is needed for tests. MockMvc tests use a mock generator to check request handling and transaction boundaries. Adapter tests point the actual Spring AI client at a loopback-only HTTP stub with synthetic data. They check the outgoing schema, model, token budget, literal message handling, failure responses, timeouts and request counts.
 

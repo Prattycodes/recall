@@ -1,5 +1,6 @@
 package io.github.prattycodes.recall;
 
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
@@ -28,6 +29,7 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -36,10 +38,15 @@ import tools.jackson.databind.json.JsonMapper;
 
 import io.github.prattycodes.recall.assessment.Difficulty;
 import io.github.prattycodes.recall.assessment.GeneratedQuestion;
+import io.github.prattycodes.recall.assessment.QuestionGenerationException;
 import io.github.prattycodes.recall.assessment.QuestionGenerator;
+import io.github.prattycodes.recall.assessment.QuestionResponse;
 import io.github.prattycodes.recall.notes.dto.LearningNoteResponse;
+import io.github.prattycodes.recall.notes.dto.UpdateLearningNoteRequest;
+import io.github.prattycodes.recall.notes.service.LearningNoteService;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -104,10 +111,12 @@ class RecallApplicationTests {
     void disabledAiNeedsNoCredentialsAndCreatesNoChatModel(@Autowired ApplicationContext context) throws Exception {
         assertThat(context.getBeansOfType(ChatModel.class)).isEmpty();
         assertThat(context.getBeansOfType(QuestionGenerator.class)).isEmpty();
-        mvc.perform(post(ENDPOINT + "/{id}/questions", createNote().id()))
+        UUID id = createNote().id();
+        mvc.perform(post(ENDPOINT + "/{id}/questions", id))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
                 .andExpect(jsonPath("$.status").value(503));
+        assertThat(countQuestions(id)).isZero();
     }
 
     @Test
@@ -140,6 +149,23 @@ class RecallApplicationTests {
                 """, Boolean.class)).isTrue();
     }
 
+    @Test
+    void flywayCreatesQuestionsWithRestrictedRuntimeGrants(@Autowired Flyway flyway) {
+        var migrator = new JdbcTemplate(flyway.getConfiguration().getDataSource());
+        assertThat(migrator.queryForObject("""
+                select success from recall_history.flyway_schema_history
+                where version = '2' and script = 'V2__create_questions.sql'
+                """, Boolean.class)).isTrue();
+        assertThat(migrator.queryForObject("""
+                select tableowner from pg_tables where schemaname = 'recall_app' and tablename = 'questions'
+                """, String.class)).isEqualTo("recall_migrator");
+        assertThat(jdbc.queryForList("""
+                select privilege from unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE',
+                    'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN']) as p(privilege)
+                where has_table_privilege('recall_app.questions', privilege)
+                """, String.class)).containsExactlyInAnyOrder("SELECT", "INSERT", "UPDATE", "DELETE");
+    }
+
     private Map<String, String> validRequest() {
         return new HashMap<>(Map.of("title", "Recall", "topic", "Learning", "content", "Practice retrieval."));
     }
@@ -168,10 +194,17 @@ class RecallApplicationTests {
         return jdbc.queryForObject("select count(*) from recall_app.learning_notes", Integer.class);
     }
 
+    private int countQuestions(UUID noteId) {
+        return jdbc.queryForObject("select count(*) from recall_app.questions where note_id = ?",
+                Integer.class, noteId);
+    }
+
     @Nested
     class GenerateQuestion {
 
         private static final String QUESTIONS = ENDPOINT + "/{id}/questions";
+        private static final String MATERIAL = "Active recall involves retrieving knowledge from memory.";
+        private static final GeneratedQuestion VALID = new GeneratedQuestion("How does recall work?", Difficulty.EASY);
 
         @MockitoBean
         QuestionGenerator generator;
@@ -197,12 +230,123 @@ class RecallApplicationTests {
                 return new GeneratedQuestion(question, difficulty);
             });
 
-            mvc.perform(post(QUESTIONS, id))
-                    .andExpect(status().isOk())
+            var snapshot = storedNote(id);
+            var response = mvc.perform(post(QUESTIONS, id))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.questionId").isNotEmpty())
                     .andExpect(jsonPath("$.noteId").value(id.toString()))
                     .andExpect(jsonPath("$.question").value(question))
                     .andExpect(jsonPath("$.difficulty").value(difficulty.name()))
-                    .andExpect(jsonPath("$.content").doesNotExist());
+                    .andExpect(jsonPath("$.createdAt").isNotEmpty())
+                    .andExpect(jsonPath("$.noteUpdatedAt").doesNotHaveJsonPath())
+                    .andExpect(jsonPath("$.content").doesNotHaveJsonPath())
+                    .andReturn().getResponse();
+
+            var created = json.readValue(response.getContentAsByteArray(), QuestionResponse.class);
+            assertThat(created.questionId().version()).isEqualTo(7);
+            assertThat(created.createdAt()).isAfterOrEqualTo(snapshot.updatedAt());
+            assertThat(countQuestions(id)).isOne();
+            var stored = jdbc.queryForObject("""
+                    select id, note_id, question, difficulty, created_at, note_updated_at
+                    from recall_app.questions where id = ?
+                    """, (rs, row) -> {
+                assertThat(rs.getTimestamp("note_updated_at").toInstant()).isEqualTo(snapshot.updatedAt());
+                return new QuestionResponse(rs.getObject("id", UUID.class), rs.getObject("note_id", UUID.class),
+                        rs.getString("question"), Difficulty.valueOf(rs.getString("difficulty")),
+                        rs.getTimestamp("created_at").toInstant());
+            }, created.questionId());
+            assertThat(stored).isEqualTo(created);
+        }
+
+        @Test
+        void keepsTheVersionUsedForGenerationAcrossLaterEdits(@Autowired LearningNoteService notes) throws Exception {
+            UUID id = saveMaterial(MATERIAL);
+            var snapshot = notes.update(id, new UpdateLearningNoteRequest("First edit", "Learning", MATERIAL, null));
+            assertThat(snapshot.updatedAt()).isAfter(snapshot.createdAt());
+            when(generator.generate("First edit", "Learning", MATERIAL)).thenReturn(VALID);
+
+            mvc.perform(post(QUESTIONS, id)).andExpect(status().isCreated());
+            var later = notes.update(id, new UpdateLearningNoteRequest("Second edit", "Learning", MATERIAL, null));
+            assertThat(later.updatedAt()).isAfter(snapshot.updatedAt());
+            var version = jdbc.queryForObject("select note_updated_at from recall_app.questions where note_id = ?",
+                    (rs, row) -> rs.getTimestamp("note_updated_at").toInstant(), id);
+            assertThat(version).isEqualTo(snapshot.updatedAt());
+        }
+
+        @Test
+        void deletingANoteCascadesOnlyToItsOwnQuestions() throws Exception {
+            UUID id = saveMaterial(MATERIAL);
+            UUID other = saveMaterial(MATERIAL);
+            when(generator.generate(anyString(), anyString(), anyString())).thenReturn(VALID);
+            mvc.perform(post(QUESTIONS, id)).andExpect(status().isCreated());
+            mvc.perform(post(QUESTIONS, id)).andExpect(status().isCreated());
+            mvc.perform(post(QUESTIONS, other)).andExpect(status().isCreated());
+            assertThat(countQuestions(id)).isEqualTo(2);
+
+            mvc.perform(delete(ENDPOINT + "/{id}", id)).andExpect(status().isNoContent());
+            assertThat(countQuestions(id)).isZero();
+            assertThat(countQuestions(other)).isOne();
+        }
+
+        @Test
+        void rejectsModificationDuringGeneration(@Autowired LearningNoteService notes) throws Exception {
+            UUID id = saveMaterial(MATERIAL);
+            when(generator.generate(anyString(), anyString(), anyString())).thenAnswer(invocation -> {
+                notes.update(id, new UpdateLearningNoteRequest("Edited", "Learning", MATERIAL, null));
+                return VALID;
+            });
+
+            mvc.perform(post(QUESTIONS, id))
+                    .andExpect(status().isConflict())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.status").value(409));
+            assertThat(storedNote(id).title()).isEqualTo("Edited");
+            assertThat(countQuestions(id)).isZero();
+        }
+
+        @Test
+        void rejectsDeletionDuringGeneration(@Autowired LearningNoteService notes) throws Exception {
+            UUID id = saveMaterial(MATERIAL);
+            when(generator.generate(anyString(), anyString(), anyString())).thenAnswer(invocation -> {
+                notes.delete(id);
+                return VALID;
+            });
+
+            mvc.perform(post(QUESTIONS, id))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.status").value(404));
+            assertThat(countQuestions(id)).isZero();
+        }
+
+        @Test
+        void noteLockBlocksCompetingWritesUntilCommit(@Autowired LearningNoteService notes,
+                                                     @Autowired TransactionTemplate transactions) throws Exception {
+            UUID id = saveMaterial(MATERIAL);
+            try (var connection = jdbc.getDataSource().getConnection();
+                    var competing = connection.prepareStatement(
+                            "select id from recall_app.learning_notes where id = ? for no key update nowait")) {
+                competing.setObject(1, id);
+                transactions.executeWithoutResult(status -> {
+                    notes.lockForRead(id);
+                    var failure = assertThrows(SQLException.class, competing::executeQuery);
+                    assertThat(failure.getSQLState()).isEqualTo("55P03"); // lock_not_available
+                });
+                try (var rows = competing.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                }
+            }
+        }
+
+        @Test
+        void providerFailureDoesNotPersistAQuestion() throws Exception {
+            UUID id = saveMaterial(MATERIAL);
+            when(generator.generate(anyString(), anyString(), anyString()))
+                    .thenThrow(new QuestionGenerationException(QuestionGenerationException.Reason.PROVIDER_FAILURE));
+
+            mvc.perform(post(QUESTIONS, id))
+                    .andExpect(status().isBadGateway())
+                    .andExpect(jsonPath("$.status").value(502));
+            assertThat(countQuestions(id)).isZero();
         }
 
         @Test
@@ -231,7 +375,7 @@ class RecallApplicationTests {
 
         @Test
         void rejectsUnusableQuestionsWithoutReturningProviderText() throws Exception {
-            UUID id = saveMaterial("Active recall involves retrieving knowledge from memory.");
+            UUID id = saveMaterial(MATERIAL);
             when(generator.generate(anyString(), anyString(), anyString()))
                     .thenReturn(null, new GeneratedQuestion(null, Difficulty.EASY),
                             new GeneratedQuestion("  ", Difficulty.MEDIUM),
@@ -244,6 +388,7 @@ class RecallApplicationTests {
                         .andExpect(jsonPath("$.status").value(502))
                         .andExpect(jsonPath("$.question").doesNotExist());
             }
+            assertThat(countQuestions(id)).isZero();
         }
     }
 
