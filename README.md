@@ -21,7 +21,7 @@ AI-powered active recall question generation.
 | Centralized exception handling | ✅ Completed |
 | Spring AI integration | ✅ Implemented |
 | AI-powered question generation | ✅ Live tested |
-| Generated question persistence | 🚧 In Progress |
+| Generated question persistence | ✅ Completed |
 | AI-powered answer evaluation | 📋 Planned |
 | Answer history and feedback | 📋 Planned |
 | Knowledge gap identification | 📋 Planned |
