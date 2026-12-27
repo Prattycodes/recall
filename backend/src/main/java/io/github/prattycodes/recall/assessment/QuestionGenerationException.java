@@ -1,14 +1,14 @@
 package io.github.prattycodes.recall.assessment;
 
-class QuestionGenerationException extends RuntimeException {
+public class QuestionGenerationException extends RuntimeException {
 
-    enum Reason {
-        DISABLED, TOO_SHORT, TOO_LONG, INVALID_OUTPUT, PROVIDER_FAILURE, UNAVAILABLE, TIMEOUT
+    public enum Reason {
+        DISABLED, TOO_SHORT, TOO_LONG, INVALID_OUTPUT, PROVIDER_FAILURE, UNAVAILABLE, TIMEOUT, NOTE_CHANGED
     }
 
     private final Reason reason;
 
-    QuestionGenerationException(Reason reason) {
+    public QuestionGenerationException(Reason reason) {
         super(reason.name());
         this.reason = reason;
     }

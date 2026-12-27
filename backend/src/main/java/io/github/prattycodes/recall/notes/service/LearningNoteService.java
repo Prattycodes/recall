@@ -4,6 +4,7 @@ import java.util.UUID;
 
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import io.github.prattycodes.recall.notes.dto.CreateLearningNoteRequest;
@@ -33,6 +34,12 @@ public class LearningNoteService {
     @Transactional(readOnly = true)
     public LearningNoteResponse get(UUID id) {
         return toResponse(requireNote(id));
+    }
+
+    // The caller must hold the lock through its dependent write.
+    @Transactional(propagation = Propagation.MANDATORY)
+    public LearningNoteResponse lockForRead(UUID id) {
+        return toResponse(repository.findForShare(id).orElseThrow(LearningNoteNotFoundException::new));
     }
 
     @Transactional(readOnly = true)

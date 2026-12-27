@@ -24,6 +24,8 @@ class QuestionExceptionHandler {
     @ExceptionHandler(QuestionGenerationException.class)
     ProblemDetail generationFailed(QuestionGenerationException exception) {
         return switch (exception.reason()) {
+            case NOTE_CHANGED -> ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                    "The note changed during question generation. Generate a new question for the updated note.");
             case TOO_SHORT -> ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT,
                     "Note content must contain at least 20 non-whitespace characters.");
             case TOO_LONG -> ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT,
