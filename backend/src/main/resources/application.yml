@@ -3,6 +3,8 @@ recall:
     # Spring AI selects a provider by name. Only an explicit true enables it.
     chat-provider:
       "true": openai
+    evaluation:
+      max-completion-tokens: ${RECALL_AI_EVALUATION_MAX_COMPLETION_TOKENS:1000}
 
 spring:
   application:

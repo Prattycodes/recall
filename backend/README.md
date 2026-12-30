@@ -121,8 +121,9 @@ After review, open the same private IntelliJ run configuration described above a
 | `RECALL_AI_ENABLED` | Set to `true` to enable OpenAI chat. Omit or set to `false` to disable it. |
 | `OPENAI_API_KEY` | Supply your key privately through the backend environment. Never put it in source, shared run settings or a request. |
 | `RECALL_AI_MODEL` | Optional, defaults to `gpt-5.4-nano`. Overrides must support Chat Completions and strict JSON Schema output. |
+| `RECALL_AI_EVALUATION_MAX_COMPLETION_TOKENS` | Optional positive integer for answer evaluation only. Defaults to `1000`. |
 
-Startup makes no generation request. Each manual generation sends the selected note's title, topic and content to OpenAI and can incur charges. Use only material you are comfortable sending. The service limits completion tokens to 300 and sets a 30-second timeout with no provider retries. A timeout can still incur charges.
+Startup makes no generation request. Each manual generation sends the selected note's title, topic and content to OpenAI and can incur charges. Use only material you are comfortable sending. Question generation has a 300-token completion limit and a 30-second timeout with no provider retries. A timeout can still incur charges.
 
 ### API
 
@@ -156,6 +157,64 @@ Recall generates the question UUIDv7 and UTC creation time. Each row records the
 | 503 | Generation disabled, key missing, rate limited or temporarily unavailable |
 | 504 | Provider timeout |
 
+## Evaluate an answer
+
+Use the `questionId` from a successful question generation response. Send `POST /api/v1/questions/{questionId}/evaluations` with `Content-Type: application/json`.
+
+```json
+{
+  "answer": "I would focus on one problem as I walk."
+}
+```
+
+The answer must be a nonblank string of at most 4,000 Unicode code points, including surrounding whitespace. Recall trims the edges and preserves internal spacing and line breaks. Instruction-like text is treated as answer data.
+
+Example **200 OK** response
+
+```json
+{
+  "questionId": "019ba52e-28e0-7338-b842-824941df11af",
+  "verdict": "CORRECT",
+  "correctConcepts": ["Concentrating on one problem while walking"],
+  "missingConcepts": [],
+  "misconceptions": [],
+  "feedback": "You identified both the focus and the activity.",
+  "idealAnswer": "While walking, concentrate on one problem."
+}
+```
+
+Recall supplies the saved question ID. The evaluator considers only what the question asks, accepts equivalent wording and distinguishes required omissions from false claims. Minor language errors and omitted optional details should not affect the verdict.
+
+| Verdict | Meaning |
+| --- | --- |
+| `CORRECT` | At least one correct concept, no missing required concepts and no misconceptions. |
+| `PARTIALLY_CORRECT` | At least one correct concept plus a required omission or misconception. |
+| `INCORRECT` | The learner made an assessable attempt with no correct concepts and at least one missing required concept or misconception. |
+| `INSUFFICIENT_ANSWER` | There is too little evidence to assess an attempt. Both correct concepts and misconceptions must be empty. Missing concepts are optional. Feedback must explain why the evidence is insufficient. |
+
+For example, if a question asks how to practise retrieval, “Reread the page until it looks familiar” makes an assessable claim. “I don't know” provides no evidence of a misconception. Both verdicts can have missing concepts alone, so Recall validates the supplied verdict against the lists and never infers or rewrites it. An inconsistent result returns HTTP 502.
+
+Each concept list is required and may contain up to five nonblank entries of up to 160 Unicode code points each. A correct concept cannot also appear verbatim as missing or mistaken. Feedback and the ideal answer must be nonblank and may contain up to 600 and 1,000 code points respectively. Recall rejects structurally invalid or inconsistent results. These checks cannot guarantee factual accuracy or the quality of an explanation.
+
+### Freshness and privacy
+
+Recall reads the question and its note in a short read-only transaction. If the note's update timestamp differs from the timestamp captured when the question was generated, request a new question. This applies even to edits of metadata. An already stale question is rejected before contacting the provider. After the call, Recall reads both records again and discards feedback if they disappeared or changed.
+
+**Recall does not persist answer attempts or evaluations.** Evaluation uses the [same AI configuration](#enable-locally) as question generation. It is disabled by default. Enable it with `RECALL_AI_ENABLED=true` and a private backend `OPENAI_API_KEY`. The optional `RECALL_AI_MODEL` override applies to both features.
+
+Each evaluation sends the note content, saved question text and trimmed answer to OpenAI. Recall keeps database IDs and credentials out of the prompt. Submit only material you are comfortable sharing with the provider. Requests can incur charges even if the result is discarded or times out.
+
+Evaluation defaults to 1,000 completion tokens. Set `RECALL_AI_EVALUATION_MAX_COMPLETION_TOKENS` to override `recall.ai.evaluation.max-completion-tokens`. With AI enabled, invalid values prevent startup. Choose a positive integer supported by the selected model. This setting leaves question generation at 300 tokens. Both operations use the configured model, their own strict JSON schemas, a 30-second timeout and no automatic retries.
+
+| Problem status | Meaning |
+| --- | --- |
+| 400 | Invalid UUID, malformed JSON, missing, blank, non-string or oversized answer |
+| 404 | Question or associated note missing, including deletion during evaluation |
+| 409 | The note changed. Generate a new question for the current version. |
+| 502 | Provider failure or unusable structured feedback |
+| 503 | AI disabled, key missing, rate limited or temporarily unavailable |
+| 504 | Provider timeout |
+
 ## Schemas and migrations
 
 The runtime pool uses `recall_user`. Hibernate validates mappings against `recall_app`. Flyway connects separately as `recall_migrator` and maintains `recall_history.flyway_schema_history`. Both schemas must already exist. The runtime role has no access to the history schema.
@@ -170,6 +229,6 @@ With Docker running, execute `.\mvnw.cmd clean verify` in PowerShell or `./mvnw 
 
 Testcontainers starts a disposable PostgreSQL 18.7 instance on a dynamically mapped port. The test fixture provisions separate logins and schemas. Tests check startup, runtime privileges, Flyway history ownership and both migrations. They exercise all five note operations, question persistence, version conflicts and cascade deletion. A second database connection verifies that the note lock blocks competing writes until commit. A missing Docker engine fails the test run.
 
-No OpenAI account or key is needed for tests. MockMvc tests use a mock generator to check request handling and transaction boundaries. Adapter tests point the actual Spring AI client at a loopback-only HTTP stub with synthetic data. They check the outgoing schema, model, token budget, literal message handling, failure responses, timeouts and request counts.
+No OpenAI account or key is needed for tests. MockMvc tests use a mock generator and evaluator to check request handling, transaction boundaries, stale data, verdicts and unchanged database rows. Adapter tests point the actual Spring AI client at a loopback-only HTTP stub with synthetic data. They check the outgoing schema, model, token budget, literal message handling, failure responses, timeouts and request counts. These deterministic tests do not measure live model accuracy, grounding or resistance to prompt injection.
 
 Maven tests and `spring-boot:run` use UTC because the JDBC driver sends the JVM time zone at connection startup. PostgreSQL 18.7 rejected the Windows JVM alias `Asia/Calcutta` in local testing. Use the same VM option for direct IntelliJ JUnit runs or when launching the JAR.
