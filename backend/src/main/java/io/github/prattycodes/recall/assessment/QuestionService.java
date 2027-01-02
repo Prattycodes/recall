@@ -37,8 +37,7 @@ public class QuestionService {
         }
 
         GeneratedQuestion result = provider.generate(note.title(), note.topic(), content);
-        if (result == null || result.question() == null || result.question().isBlank()
-                || result.question().length() > 500 || result.difficulty() == null) {
+        if (result == null || !result.isValid()) {
             throw new QuestionGenerationException(Reason.INVALID_OUTPUT);
         }
         return writer.save(note, result);

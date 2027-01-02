@@ -1,36 +1,64 @@
 package io.github.prattycodes.recall.assessment;
 
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+import io.github.prattycodes.recall.assessment.AnswerEvaluator.ExpectedConcept;
+import io.github.prattycodes.recall.assessment.EvaluationException.Reason;
 
 public record GeneratedEvaluation(
-        EvaluationVerdict verdict,
-        List<String> correctConcepts,
-        List<String> missingConcepts,
+        Boolean assessable,
+        List<ConceptResult> conceptResults,
         List<String> misconceptions,
         String feedback,
         String idealAnswer
 ) {
 
-    boolean isValid() {
-        if (verdict == null || !validConcepts(correctConcepts) || !validConcepts(missingConcepts)
+    private static final Pattern WORD = Pattern.compile("(?U)\\w+");
+
+    public enum Status {
+        COVERED, MISSING
+    }
+
+    public record ConceptResult(String conceptId, Status status) {
+    }
+
+    Set<String> validatedCoveredIds(List<ExpectedConcept> expected) {
+        if (assessable == null || conceptResults == null || conceptResults.size() != expected.size()
                 || !validConcepts(misconceptions) || !validText(feedback, 600) || !validText(idealAnswer, 1_000)) {
-            return false;
+            throw new EvaluationException(Reason.INVALID_OUTPUT);
         }
 
-        if (!Collections.disjoint(correctConcepts, missingConcepts)
-                || !Collections.disjoint(correctConcepts, misconceptions)) {
-            return false;
+        var remaining = new HashSet<String>();
+        expected.forEach(concept -> remaining.add(concept.conceptId()));
+        if (containsLabel(feedback, remaining) || containsLabel(idealAnswer, remaining)
+                || misconceptions.stream().anyMatch(text -> containsLabel(text, remaining))) {
+            throw new EvaluationException(Reason.INVALID_OUTPUT);
         }
+        var covered = new HashSet<String>();
+        for (var result : conceptResults) {
+            if (result == null || result.status() == null || !remaining.remove(result.conceptId())) {
+                throw new EvaluationException(Reason.INVALID_OUTPUT);
+            }
+            if (result.status() == Status.COVERED) {
+                covered.add(result.conceptId());
+            }
+        }
+        if (!assessable && (!covered.isEmpty() || !misconceptions.isEmpty())) {
+            throw new EvaluationException(Reason.INVALID_OUTPUT);
+        }
+        for (var concept : expected) {
+            if (covered.contains(concept.conceptId()) && misconceptions.contains(concept.concept())) {
+                throw new EvaluationException(Reason.INVALID_OUTPUT);
+            }
+        }
+        return covered;
+    }
 
-        boolean hasCorrect = !correctConcepts.isEmpty();
-        boolean hasGap = !missingConcepts.isEmpty() || !misconceptions.isEmpty();
-        return switch (verdict) {
-            case CORRECT -> hasCorrect && !hasGap;
-            case PARTIALLY_CORRECT -> hasCorrect && hasGap;
-            case INCORRECT -> !hasCorrect && hasGap;
-            case INSUFFICIENT_ANSWER -> !hasCorrect && misconceptions.isEmpty();
-        };
+    private static boolean containsLabel(String text, Set<String> labels) {
+        return WORD.matcher(text).results().anyMatch(match -> labels.contains(match.group()));
     }
 
     private static boolean validConcepts(List<String> concepts) {
