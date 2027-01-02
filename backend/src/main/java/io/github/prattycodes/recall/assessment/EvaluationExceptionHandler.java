@@ -46,6 +46,14 @@ class EvaluationExceptionHandler {
     ProblemDetail evaluationFailed(EvaluationException exception) {
         return switch (exception.reason()) {
             case NOT_FOUND -> notFound();
+            case RUBRIC_UNAVAILABLE -> {
+                var problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                        "This question has no grading rubric. Generate a fresh question to evaluate an answer.");
+                problem.setProperty("code", "QUESTION_RUBRIC_UNAVAILABLE");
+                yield problem;
+            }
+            case SNAPSHOT_CHANGED -> ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                    "The question or its grading criteria changed during evaluation. Generate a fresh question.");
             case NOTE_CHANGED -> ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
                     "The learning note has changed. Generate a new question for the updated note.");
             case DISABLED -> ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE,

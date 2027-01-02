@@ -8,14 +8,16 @@ import io.github.prattycodes.recall.notes.dto.LearningNoteResponse;
 import io.github.prattycodes.recall.notes.service.LearningNoteService;
 
 @Component
-class QuestionWriter {
+public class QuestionWriter {
 
     private final LearningNoteService notes;
     private final QuestionRepository questions;
+    private final QuestionConceptRepository concepts;
 
-    QuestionWriter(LearningNoteService notes, QuestionRepository questions) {
+    QuestionWriter(LearningNoteService notes, QuestionRepository questions, QuestionConceptRepository concepts) {
         this.notes = notes;
         this.questions = questions;
+        this.concepts = concepts;
     }
 
     @Transactional
@@ -28,6 +30,10 @@ class QuestionWriter {
 
         var saved = questions.save(new Question(snapshot.id(), snapshot.updatedAt(),
                 generated.question().strip(), generated.difficulty()));
+        int position = 1;
+        for (String concept : generated.expectedConcepts()) {
+            concepts.save(new QuestionConcept(saved.getId(), concept.strip(), position++));
+        }
         return new QuestionResponse(saved.getId(), saved.getNoteId(), saved.getQuestion(),
                 saved.getDifficulty(), saved.getCreatedAt());
     }
